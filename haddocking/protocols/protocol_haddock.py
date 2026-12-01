@@ -25,7 +25,9 @@
 # **************************************************************************
 
 import json, os, re
-from Bio.PDB import PDBParser, NeighborSearch
+from Bio.PDB import PDBParser, PDBIO, Select, NeighborSearch
+from Bio.PDB.Chain import Chain
+from Bio.PDB.Residue import Residue
 
 from pyworkflow.protocol import params
 from pwem.protocols import EMProtocol
@@ -43,6 +45,14 @@ FROM_ACTIVE = 'From active'
 AUTO_TOP, USER_TOP = 0, 1
 COVALENT_CUTOFF = 1.9
 RIGDOC, FLEXREF, EMMIN, CLUST, SELMOD, SELCLUST, CAPRI, CONTACT = list(range(8))
+
+
+class AtomSelect(Select):
+  def __init__(self, accepted):
+    self.accepted = accepted
+
+  def accept_atom(self, atom):
+    return self.accepted(atom)
 
 
 class ProtHaddockPrediction(EMProtocol):
@@ -310,20 +320,25 @@ class ProtHaddockPrediction(EMProtocol):
       self.runChainReres(inFile, mergedFile, segId)
       return mergedFile
 
-    keptFile, atomLines, nKept = self.getNoLigandFile(num), [], 0
-    if self.getAtomLines(keptFile):
+    keptFile, nKept = self.getNoLigandFile(num), 0
+    keptAtoms = self.getAtoms(keptFile)
+    if keptAtoms:
       self.runChainReres(keptFile, mergedFile, segId)
-      atomLines = self.getAtomLines(mergedFile)
-      nKept = len({line[22:27] for line in atomLines})
+      mergedModel = self.getModel(mergedFile)
+      mergedChain = list(mergedModel.get_chains())[0]
+      nKept = len(list(mergedModel.get_residues()))
+    else:
+      mergedChain = Chain(segId)
 
     resName, ligResid = LIGAND_RESNAMES[num - 1], nKept + 1
-    for line in self.getAtomLines(ligFile):
-      atomLines.append(f'HETATM{line[6:17]}{resName:>3} {segId}{ligResid:>4} {line[27:]}')
+    ligResidue = Residue((f'H_{resName}', ligResid, ' '), resName, '    ')
+    for atom in self.getAtoms(ligFile):
+      atom.get_parent().detach_child(atom.get_id())
+      atom.set_parent(None)
+      ligResidue.add(atom)
+    mergedChain.add(ligResidue)
 
-    with open(mergedFile, 'w') as f:
-      for i, line in enumerate(atomLines):
-        f.write(f'{line[:6]}{i + 1:>5}{line[11:]}')
-      f.write('END\n')
+    self.writeStructure(mergedChain, mergedFile)
     return mergedFile
 
   def runChainReres(self, inFile, outFile, segId):
@@ -331,12 +346,11 @@ class ProtHaddockPrediction(EMProtocol):
     haddockPlugin.runScript(self, '', mergeArgs, HADDOCK_DIC, scriptDir='', pyStr='')
 
   def getUnsupportedResnames(self, num, supported):
-    resNames = {line[17:20].strip() for line in self.getAtomLines(self.getPDBFile(num))}
+    resNames = {res.get_resname().strip() for res in self.getModel(self.getPDBFile(num)).get_residues()}
     return sorted(resNames.difference(supported).difference(WATER_RESNAMES))
 
   def getLigandResidueKeys(self, num, unsupported):
-    structModel = PDBParser(QUIET=True).get_structure('input', self.getPDBFile(num))[0]
-    residues = list(structModel.get_residues())
+    residues = list(self.getModel(self.getPDBFile(num)).get_residues())
     candidates = [res for res in residues if res.get_id()[0] != ' ' and
                   res.get_resname().strip() not in WATER_RESNAMES and len(res) > 1]
     nSearch = NeighborSearch([atom for res in candidates for atom in res if atom.element != 'H'])
@@ -354,8 +368,7 @@ class ProtHaddockPrediction(EMProtocol):
     return [self.getResidueKey(res) for res in residues if res in ligRes]
 
   def getIonResidueKeys(self, num):
-    structModel = PDBParser(QUIET=True).get_structure('input', self.getPDBFile(num))[0]
-    return [self.getResidueKey(res) for res in structModel.get_residues()
+    return [self.getResidueKey(res) for res in self.getModel(self.getPDBFile(num)).get_residues()
             if res.get_id()[0] != ' ' and len(res) == 1 and res.get_resname().strip() not in WATER_RESNAMES]
 
   def parametrizeLigand(self, num, ligKeys, removedKeys):
@@ -363,22 +376,16 @@ class ProtHaddockPrediction(EMProtocol):
     os.makedirs(ligDir, exist_ok=True)
     heavyFile, mol2File = os.path.join(ligDir, 'ligand_heavy.pdb'), os.path.join(ligDir, 'ligand_H.mol2')
 
-    ligKeys, removedKeys, ligLines, keptLines = set(ligKeys), set(removedKeys), [], []
-    for line in self.getAtomLines(self.getPDBFile(num)):
-      key = self.getLineKey(line)
-      if key in removedKeys:
-        continue
-      elif key not in ligKeys:
-        keptLines.append(line)
-      elif self.getLineElement(line) != 'H':
-        ligLines.append(line)
+    ligKeys, removedKeys = set(ligKeys), set(removedKeys)
+    model = self.getModel(self.getPDBFile(num))
+    isKept = lambda atom: self.getResidueKey(atom.get_parent()) not in removedKeys | ligKeys
+    isLigHeavy = lambda atom: self.getResidueKey(atom.get_parent()) in ligKeys and atom.element != 'H'
 
     if removedKeys:
       self.info(f'Input {num}: removed isolated ions {", ".join(sorted(removedKeys))}')
 
-    for oFile, lines in [(heavyFile, ligLines), (self.getNoLigandFile(num), keptLines)]:
-      with open(oFile, 'w') as f:
-        f.write(''.join(lines) + 'END\n')
+    self.writeStructure(model, heavyFile, isLigHeavy)
+    self.writeStructure(model, self.getNoLigandFile(num), isKept)
 
     pH = getattr(self, f'ligPH_{num}').get()
     pwchemPlugin.runOPENBABEL(self, args=f'-ipdb {heavyFile} -omol2 -O {mol2File} -p {pH}', cwd=ligDir)
@@ -397,9 +404,8 @@ class ProtHaddockPrediction(EMProtocol):
       f.write(topStr)
     with open(f'{acBase}_CNS.par') as fIn, open(self.getLigandParFile(num), 'w') as fOut:
       fOut.write(fIn.read())
-    ligLines = [line for line in self.getAtomLines(f'{acBase}_NEW.pdb') if line[12:16].strip() not in droppedH]
-    with open(self.getLigandPDBFile(num), 'w') as f:
-      f.write(''.join(ligLines) + 'END\n')
+    self.writeStructure(self.getModel(f'{acBase}_NEW.pdb'), self.getLigandPDBFile(num),
+                        lambda atom: atom.get_name().strip() not in droppedH)
 
   def toUnitedAtomTopology(self, topStr):
     lines = topStr.splitlines(keepends=True)
@@ -502,11 +508,8 @@ class ProtHaddockPrediction(EMProtocol):
     nucleic acid (P) backbone atoms. Ligand-like inputs (e.g. glycans such as LPS, made
     entirely of HETATM records) have none, so that step must be skipped for them, as done
     in the HADDOCK3 protein-glycan docking example, which never sets unambig_fname.'''
-    with open(pdbFile) as f:
-      for line in f:
-        if line.startswith('ATOM') and line[12:16].strip() in ('CA', 'P'):
-          return True
-    return False
+    return any(atom.get_name().strip() in ('CA', 'P') for res in self.getModel(pdbFile).get_residues()
+               if res.get_id()[0] == ' ' for atom in res)
   
   def createRestraintsFile(self):
     mapRes, segIds = {}, ['A', 'B']
@@ -678,20 +681,20 @@ class ProtHaddockPrediction(EMProtocol):
   def getTopSource(self, num):
     return getattr(self, f'ligTopSource_{num}').get()
 
-  def getAtomLines(self, pdbFile):
-    with open(pdbFile) as f:
-      return [line for line in f if line.startswith(('ATOM', 'HETATM'))]
+  def getModel(self, pdbFile):
+    return PDBParser(QUIET=True).get_structure('struct', pdbFile)[0]
 
-  def getLineKey(self, line):
-    return f'{line[21]}|{line[22:26].strip()}|{line[26].strip()}|{line[17:20].strip()}'
+  def getAtoms(self, pdbFile):
+    return list(PDBParser(QUIET=True).get_structure('struct', pdbFile).get_atoms())
+
+  def writeStructure(self, entity, outFile, accepted=lambda atom: True):
+    io = PDBIO()
+    io.set_structure(entity)
+    io.save(outFile, AtomSelect(accepted))
 
   def getResidueKey(self, res):
     _, resNum, iCode = res.get_id()
     return f'{res.get_parent().get_id()}|{resNum}|{iCode.strip()}|{res.get_resname().strip()}'
-
-  def getLineElement(self, line):
-    element = line[76:78].strip() if len(line) > 77 else ''
-    return element.upper() if element else line[12:16].strip().lstrip('0123456789')[:1].upper()
 
   def getLigandInfo(self, num):
     with open(self.getLigandInfoFile()) as f:
@@ -736,18 +739,17 @@ class ProtHaddockPrediction(EMProtocol):
     ligKeys, unsupported = set(ligInfo['ligandKeys']), set(ligInfo['unsupported'])
     removedKeys = set(ligInfo.get('removedKeys', []))
 
-    resNumDic, ligOriIds, ligIds, prevKey, c = {}, [], set(), None, 0
-    for line in self.getAtomLines(self.getPDBFile(num)):
-      key, oriId = self.getLineKey(line), f'{line[21]}_{line[22:26].strip()}'
+    resNumDic, ligOriIds, ligIds, c = {}, [], set(), 0
+    for res in self.getModel(self.getPDBFile(num)).get_residues():
+      key, oriId = self.getResidueKey(res), f'{res.get_parent().get_id()}_{res.get_id()[1]}'
       if key in removedKeys:
         continue
       if key in ligKeys:
         ligOriIds.append(oriId)
         continue
-      if key != prevKey:
-        c, prevKey = c + 1, key
+      c += 1
       resNumDic.setdefault(oriId, str(c))
-      if line[17:20].strip() in unsupported:
+      if res.get_resname().strip() in unsupported:
         ligIds.add(resNumDic[oriId])
 
     if ligOriIds:
