@@ -55,10 +55,13 @@ class ProtMakeEnsemble(EMProtocol):
   def getEnsembleFile(self):
     return self._getPath('ensemble.pdb')
 
+  def getModelFile(self, num):
+    return self._getExtraPath(f'model_{num}.pdb')
+
   def makeEnsembleStep(self):
     pdbFiles = []
     for i, ptr in enumerate(self.inputStructs):
-      pdbFile = os.path.abspath(self._getExtraPath(f'model_{i + 1}.pdb'))
+      pdbFile = os.path.abspath(self.getModelFile(i + 1))
       pdbFromASFile(ptr.get().getFileName(), pdbFile, ptr.get())
       pdbFiles.append(pdbFile)
 
