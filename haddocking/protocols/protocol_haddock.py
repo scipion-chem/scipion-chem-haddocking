@@ -34,7 +34,8 @@ from pwem.objects import SetOfAtomStructs, AtomStruct
 from pwchem.utils import clusterSurfaceCoords, createPocketFile, getBaseName, pdbFromASFile, getBaseFileName, \
   natural_sort, gunzipFile
 
-from ..constants import HADDOCK_DIC, DEF_PROTOCOL, HADDOCK_HEADER, NANOBODY_PROTOCOL, NANOBODY_URL
+from ..constants import HADDOCK_DIC, DEF_PROTOCOL, HADDOCK_HEADER, NANOBODY_PROTOCOL, NANOBODY_URL, \
+  CAPRIEVAL_DIR, CAPRI_MODULE
 from .. import Plugin as haddockPlugin
 
 FROM_ACTIVE = 'From active'
@@ -112,8 +113,35 @@ class ProtHaddockPrediction(EMProtocol):
                            'comma-separated:\n\nsteName:: paramName1: paramValue1, paramName2: paramValue2')
 
     self._defineNanobodyParams(form)
+    self._defineReferenceParams(form)
 
     form.addParallelSection(threads=4, mpi=1)
+
+  def _defineReferenceParams(self, form):
+    rGroup = form.addGroup('CAPRI reference')
+    rGroup.addParam('useReference', params.BooleanParam, default=False, label='Use a reference structure: ',
+                    help="Whether to evaluate the models against a known structure of the complex. The CAPRI "
+                         "evaluation steps then report how close each model is to that reference (i-RMSD, Fnat, "
+                         "l-RMSD, il-RMSD, DockQ).\n\nIf no reference is given, HADDOCK uses the best scoring model "
+                         "as reference instead, so those columns only measure how similar each model is to the top "
+                         "one, not how accurate it is.\n\nA reference is only available when the answer is already "
+                         "known, so this is meant to benchmark a docking setup on a solved complex, or to compare "
+                         "the models against a homologous complex. HADDOCK aligns the sequences of the reference "
+                         "and the models, so they do not need to be identical.")
+    rGroup.addParam('refStruct', params.PointerParam, pointerClass='AtomStruct', allowsNull=True,
+                    condition='useReference', label='Reference structure: ',
+                    help="Structure of the complex to evaluate the models against. It must contain the two "
+                         "partners, one chain each.")
+
+    for num in range(1, 3):
+      rGroup.addParam(f'refChain_{num}', params.StringParam, default='', condition='useReference',
+                      label=f'Reference chain of input {num}: ',
+                      help=f"Chain of the reference structure corresponding to input {num}. Mind that HADDOCK "
+                           f"names the chains by input order, so the chain you choose here is renamed to "
+                           f"'{self.getSegId(num)}' and renumbered from 1, as input {num} itself is. Choosing the "
+                           f"chains the wrong way round gives meaningless metrics instead of an error.\n\nUse the "
+                           f"magnifying glass to list the chains of the reference structure.")
+    return form
 
   def _defineNanobodyParams(self, form):
     nGroup = form.addGroup('Nanobody-antigen workflow', condition=f'workflowType=={NANOBODY_WF}')
@@ -243,6 +271,7 @@ class ProtHaddockPrediction(EMProtocol):
   def defineRestrictionsStep(self):
     for num in range(1, 3):
       self.createMergedPDB(num)
+    self.prepareReference()
 
     # Create restraint files to keep the chains of each input together
     self.restraintChains()
@@ -278,7 +307,32 @@ class ProtHaddockPrediction(EMProtocol):
     mergeArgs = f'pdb_chain -{segId} {inFile} | pdb_reres -1 > {mergedFile}'
     haddockPlugin.runScript(self, '', mergeArgs, HADDOCK_DIC, scriptDir='', pyStr='')
     return mergedFile
-  
+
+  def prepareReference(self):
+    '''Builds the CAPRI reference with the chain names and the residue numbering of the HADDOCK models:
+    the chain chosen for each input is renamed to its segId and renumbered from 1
+    '''
+    if not self.useReference.get():
+      return
+
+    refPDB = self.getReferencePDBFile()
+    pdbFromASFile(self.getReferenceInputFile(), refPDB, self.getReferenceStruct())
+
+    partFiles = []
+    for num in range(1, 3):
+      chain, partFile = self.getReferenceChain(num), self.getReferencePartFile(num)
+      selArgs = f'pdb_selchain -{chain} {refPDB} | pdb_chain -{self.getSegId(num)} | pdb_reres -1 > {partFile}'
+      haddockPlugin.runScript(self, '', selArgs, HADDOCK_DIC, scriptDir='', pyStr='')
+      if not self.getAtomLines(partFile):
+        raise ValueError(f'No atoms were extracted from chain {chain} of the reference structure for input {num}. '
+                         f'The chains of the reference are {", ".join(self.getReferenceChains())}')
+      partFiles.append(partFile)
+
+    with open(self.getReferenceFile(), 'w') as f:
+      for partFile in partFiles:
+        f.write(''.join(self.getAtomLines(partFile)) + 'TER\n')
+      f.write('END\n')
+
   def restraintChains(self):
     oStr = ''
     for num in range(1,3):
@@ -334,10 +388,18 @@ class ProtHaddockPrediction(EMProtocol):
   def getWorkflowStr(self, ambRestrFile, unambRestrFile):
       wfType = self.workflowType.get()
       if wfType == MANUAL_WF:
-          return self.buildConfStr(self.parseManualWorkflow(), ambRestrFile, unambRestrFile)
+          wfStr = self.buildConfStr(self.parseManualWorkflow(), ambRestrFile, unambRestrFile)
       elif wfType == NANOBODY_WF:
-          return self.buildNanobodyConfStr(ambRestrFile, unambRestrFile)
-      return self.buildDefaultConfStr(ambRestrFile, unambRestrFile)
+          wfStr = self.buildNanobodyConfStr(ambRestrFile, unambRestrFile)
+      else:
+          wfStr = self.buildDefaultConfStr(ambRestrFile, unambRestrFile)
+      return self.addReferenceToConf(wfStr)
+
+  def addReferenceToConf(self, confStr):
+      refFile = self.getReferenceFile()
+      if not refFile:
+          return confStr
+      return confStr.replace(CAPRI_MODULE, f'{CAPRI_MODULE}\nreference_fname = "{refFile}"')
 
   def buildDefaultConfStr(self, ambRestrFile, unambRestrFile):
       tol = self.tolerance.get()
@@ -542,6 +604,63 @@ class ProtHaddockPrediction(EMProtocol):
   def getConfFile(self):
     return os.path.abspath(self._getExtraPath('confFile.txt'))
 
+  def getAtomLines(self, pdbFile):
+    with open(pdbFile) as f:
+      return [line for line in f if line.startswith(('ATOM', 'HETATM'))]
+
+  def getReferenceStruct(self):
+    return self.refStruct.get()
+
+  def getReferenceInputFile(self):
+    return os.path.abspath(self.getReferenceStruct().getFileName())
+
+  def getReferenceChain(self, num):
+    chainStr = (getattr(self, f'refChain_{num}').get() or '').strip()
+    if chainStr.startswith('{'):
+      chainStr = json.loads(chainStr)['chain'].strip()
+    return chainStr
+
+  def getReferenceChains(self):
+    '''Returns the chain ids present in the reference structure'''
+    inFile = self.getReferenceInputFile()
+    parser = PDBParser if inFile.endswith('.pdb') else MMCIFParser
+    structModel = parser(QUIET=True).get_structure(getBaseName(inFile), inFile)[0]
+    return [chain.get_id() for chain in structModel.get_chains()]
+
+  def getReferencePDBFile(self):
+    return os.path.abspath(self._getExtraPath('reference_input.pdb'))
+
+  def getReferencePartFile(self, num):
+    return os.path.abspath(self._getExtraPath(f'reference_{num}.pdb'))
+
+  def getReferenceFile(self):
+    return os.path.abspath(self._getExtraPath('reference.pdb')) if self.useReference.get() else ''
+
+  def getCaprievalSteps(self):
+    '''Returns the names of the caprieval directories written in the run directory, in execution order'''
+    runDir = self.getRunDir()
+    if not os.path.isdir(runDir):
+      return []
+
+    capriDirs = [oDir for oDir in os.listdir(runDir) if oDir.endswith(CAPRIEVAL_DIR)
+                 and os.path.isdir(os.path.join(runDir, oDir))]
+    return natural_sort(capriDirs)
+
+  def getCaprievalDir(self, stepName):
+    return os.path.join(self.getRunDir(), stepName)
+
+  def getCapriReference(self, capriDir):
+    '''Returns the reference structure used by a caprieval step, empty if the best scoring model was used'''
+    paramsFile = os.path.join(capriDir, 'params.cfg')
+    if not os.path.exists(paramsFile):
+      return ''
+
+    with open(paramsFile) as f:
+      for line in f:
+        if line.strip().startswith('reference_fname'):
+          return line.split('=', 1)[1].strip().strip('"')
+    return ''
+
   def getOutputModelFiles(self):
     runDir = self.getRunDir()
     oDirs = [os.path.join(runDir, oDir) for oDir in os.listdir(runDir) if len(oDir.split('_')) == 2]
@@ -563,10 +682,31 @@ class ProtHaddockPrediction(EMProtocol):
   ############### MANAGER FUNCTIONS ####################,
 
   def _validate(self):
-    errors = self.validateRestraints()
+    errors = self.validateRestraints() + self.validateReference()
     if self.workflowType.get() == NANOBODY_WF and self.nbSelect.get() > self.nbSampling.get():
       errors.append(f'The number of selected models ({self.nbSelect.get()}) cannot be larger than the number of '
                     f'generated models ({self.nbSampling.get()}) in the Nanobody-antigen workflow.')
+    return errors
+
+  def validateReference(self):
+    if not self.useReference.get():
+      return []
+    elif not self.getReferenceStruct():
+      return ['No reference structure selected. Choose one or uncheck "Use a reference structure".']
+
+    errors, refChains = [], self.getReferenceChains()
+    chosen = [self.getReferenceChain(num) for num in range(1, 3)]
+    for num, chain in enumerate(chosen, start=1):
+      if not chain:
+        errors.append(f'No reference chain defined for input {num}. The chains of the reference structure are '
+                      f'{", ".join(refChains)}.')
+      elif chain not in refChains:
+        errors.append(f'The chain "{chain}" chosen for input {num} is not present in the reference structure, '
+                      f'whose chains are {", ".join(refChains)}.')
+
+    if not errors and chosen[0] == chosen[1]:
+      errors.append(f'The same reference chain "{chosen[0]}" was chosen for both inputs. Each input must be '
+                    f'matched to a different chain of the reference structure.')
     return errors
 
   def validateRestraints(self):

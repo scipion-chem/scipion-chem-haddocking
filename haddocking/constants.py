@@ -125,6 +125,9 @@ top_models = {}
 
 # ===================================================================='''
 
+CAPRIEVAL_DIR = '_caprieval'
+CAPRI_MODULE = '[caprieval]'
+
 NANOBODY_URL = 'https://www.bonvinlab.org/education/HADDOCK3/HADDOCK3-nanobody-antigen/'
 
 NANOBODY_PROTOCOL = '''
