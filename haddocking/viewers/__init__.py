@@ -5,3 +5,4 @@
 # **************************************************************************
 from .viewer_prodigy import *
 from .viewer_mkensemble import *
+from .viewer_haddock import *
