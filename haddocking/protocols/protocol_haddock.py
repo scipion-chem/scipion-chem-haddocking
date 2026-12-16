@@ -24,7 +24,7 @@
 # *
 # **************************************************************************
 
-import json, os
+import json, os, re
 from Bio.PDB import PDBParser, MMCIFParser
 
 from pyworkflow.protocol import params
@@ -507,6 +507,29 @@ class ProtHaddockPrediction(EMProtocol):
                        f'present in its structure')
     return [mapDic[resId] for resId in resIds]
 
+  def getRestraintResidues(self):
+    '''Returns {segId: {'active': [...], 'passive': [...]}} with the residue numbers written in the ambiguous
+    restraints file, already in the numbering of the output models
+    '''
+    resDic = {self.getSegId(num): {'active': set(), 'passive': set()} for num in range(1, 3)}
+    restrFile = self.getAmbRestrFile()
+    if not os.path.exists(restrFile):
+      return {segId: {kind: [] for kind in kinds} for segId, kinds in resDic.items()}
+
+    with open(restrFile) as f:
+      blocks = f.read().split('assign')[1:]
+
+    for block in blocks:
+      head = re.match(r'\s*\(\s*resid (\d+) and segid (\w)\)', block)
+      if not head:
+        continue
+      resDic[head.group(2)]['active'].add(int(head.group(1)))
+      for resNum, segId in re.findall(r'\( resid (\d+) and segid (\w)\)', block[head.end():]):
+        resDic[segId]['passive'].add(int(resNum))
+
+    return {segId: {'active': sorted(kinds['active']),
+                    'passive': sorted(kinds['passive'] - kinds['active'])} for segId, kinds in resDic.items()}
+
   def parseSASAFile(self, sasaFile):
     '''Return a dictionary {chain_resnum: [backboneSASA, sideSASA]}'''
     sasaDic = {}
@@ -713,7 +736,11 @@ class ProtHaddockPrediction(EMProtocol):
     errors = []
     actDefined = [bool(self.getDefinedResidues(num, 'active')) for num in range(1, 3)]
     if not any(actDefined):
-      errors.append('No active restraint residues defined for any input. Define the residues of interest in the '
+      errors.append('No active restraint residues defined for any input. HADDOCK writes one ambiguous restraint '
+                    'per active residue and uses the passive ones only as their possible partners, so defining '
+                    'passive residues alone on both inputs writes an empty restraints file and the docking would '
+                    'run unrestrained. Leaving the active residues of one input empty is fine, that is the loose '
+                    'interface setup, but at least one of the two inputs needs active residues. Define them in the '
                     '"Ambiguous restraints" tab and press the "Add defined restraints" wizard so that they appear '
                     'in the "Active restraints summary".')
 

@@ -22,6 +22,8 @@ from tkinter import ttk, filedialog
 from pyworkflow.protocol import params
 from pyworkflow.viewer import ProtocolViewer, View, DESKTOP_TKINTER
 
+from pwchem.viewers import PyMolViewer
+
 from haddocking.protocols.protocol_haddock import ProtHaddockPrediction
 
 NO_REFERENCE_NOTE = ('No reference structure was given, so the best scoring model was used as reference. '
@@ -32,6 +34,9 @@ CAPRI_LEGEND = ('i-RMSD: backbone RMSD of the interface residues only.   l-RMSD:
                 'superimposing the first one, so it measures its overall placement.   il-RMSD: RMSD of the interface '
                 'of the second partner.   Fnat: fraction of the contacts of the reference that the model recovers.   '
                 'DockQ: 0 to 1 combination of Fnat, i-RMSD and l-RMSD.   RMSD: backbone RMSD of the whole complex.')
+
+MODEL_COLORS = ['skyblue', 'palegreen', 'wheat', 'lightpink', 'paleyellow', 'lightblue', 'palecyan']
+PARTNER_COLOR, ACTIVE_COLOR, PASSIVE_COLOR, REFERENCE_COLOR = 'grey70', 'red', 'orange', 'purple'
 
 CAPRI_LABELS = {'caprieval_rank': 'rank', 'score': 'HADDOCK score', 'irmsd': 'i-RMSD interface',
                 'lrmsd': 'l-RMSD ligand', 'ilrmsd': 'il-RMSD interf-lig', 'rmsd': 'RMSD global', 'fnat': 'Fnat',
@@ -139,9 +144,85 @@ class ProtHaddockPredictionViewer(ProtocolViewer):
         form.addParam('showClusters', params.LabelParam, label='Display clusters table (capri_clt.tsv): ',
                       help='Per cluster statistics, with the mean and standard deviation of the metrics of the '
                            'models of each cluster. Clusters are ranked by the score of their best models.')
+        self._definePymolParams(form)
+
+    def _definePymolParams(self, form):
+        form.addSection(label='PyMOL')
+        form.addParam('topModels', params.IntParam, default=3, label='Number of top models: ',
+                      help='How many of the output models to open, taken in order of HADDOCK score. They are all '
+                           'superimposed on the first partner of the best one, so that the different placements of '
+                           'the second partner can be compared directly.')
+        form.addParam('showPymol', params.LabelParam, label='Display top models in PyMOL: ',
+                      help='Opens the models in PyMOL. Only the best model keeps its first partner shown, the '
+                           'duplicated copies of the others are hidden. The residues used to build the ambiguous '
+                           'restraints are stored as named selections (active_A, passive_A, active_B, passive_B) so '
+                           'they can be switched on and off, with the active ones coloured red and the passive ones '
+                           'orange. If a CAPRI reference structure was given it is loaded and superimposed too.')
 
     def _getVisualizeDict(self):
-        return {'showModels': self._showModels, 'showClusters': self._showClusters}
+        return {'showModels': self._showModels, 'showClusters': self._showClusters, 'showPymol': self._showPymol}
+
+    def _showPymol(self, paramName=None):
+        models = self.getTopModels()
+        if not models:
+            raise FileNotFoundError('No output models found. Mind that the models are only available once the '
+                                    'protocol has finished and produced its output structures.')
+
+        pmlFile = self.protocol._getExtraPath('topModels.pml')
+        with open(pmlFile, 'w') as f:
+            f.write(self.buildPmlStr(models))
+        return [PyMolViewer(project=self.getProject())._visualize(pmlFile)[0]]
+
+    def getTopModels(self):
+        '''Returns [(objectName, modelFile)] of the best scoring output models, best first'''
+        outSet = getattr(self.protocol, 'outputStructures', None)
+        if outSet is None:
+            return []
+
+        scored = []
+        for item in outSet:
+            score = getattr(item, 'HaddockScore', None)
+            scored.append((score.get() if score else 0.0, item.getFileName()))
+
+        scored.sort(key=lambda scoreFile: scoreFile[0])
+        return [(f'rank{i}_{os.path.basename(mFile).replace(".pdb", "")}', os.path.abspath(mFile))
+                for i, (score, mFile) in enumerate(scored[:max(1, self.topModels.get())], start=1)]
+
+    def buildPmlStr(self, models):
+        bestName = models[0][0]
+        lines = [f'load {mFile}, {mName}' for mName, mFile in models]
+
+        reference = self.protocol.getReferenceFile()
+        if reference and os.path.exists(reference):
+            lines.append(f'load {reference}, reference')
+
+        lines += ['hide everything', 'show cartoon', 'bg_color white',
+                  f'color {PARTNER_COLOR}, chain A']
+        for i, (mName, _) in enumerate(models):
+            lines.append(f'color {MODEL_COLORS[i % len(MODEL_COLORS)]}, {mName} and chain B')
+            if mName != bestName:
+                lines += [f'align {mName} and chain A, {bestName} and chain A', f'hide cartoon, {mName} and chain A']
+
+        if reference and os.path.exists(reference):
+            lines += [f'align reference and chain A, {bestName} and chain A',
+                      f'color {REFERENCE_COLOR}, reference and chain B', 'hide cartoon, reference and chain A']
+
+        lines += self.getRestraintSelectionLines()
+        lines += ['delete _align*', 'deselect', f'orient {bestName}']
+        return '\n'.join(lines) + '\n'
+
+    def getRestraintSelectionLines(self):
+        '''Named selections with the residues used to build the ambiguous restraints, coloured by kind'''
+        lines, colors = [], {'active': ACTIVE_COLOR, 'passive': PASSIVE_COLOR}
+        for segId, kinds in self.protocol.getRestraintResidues().items():
+            for kind, resNums in kinds.items():
+                if resNums:
+                    selName = f'{kind}_{segId}'
+                    resStr = '+'.join(str(resNum) for resNum in resNums)
+                    lines += [f'select {selName}, chain {segId} and resi {resStr}',
+                              f'color {colors[kind]}, {selName}',
+                              f'show sticks, {selName} and not (name C+N+O)']
+        return lines
 
     def _showModels(self, paramName=None):
         return self._showCapriTable('capri_ss.tsv', 'Models')
