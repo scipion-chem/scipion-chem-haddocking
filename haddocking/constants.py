@@ -124,3 +124,39 @@ top_models = {}
 [contactmap]
 
 # ===================================================================='''
+
+CAPRIEVAL_DIR = '_caprieval'
+CAPRI_MODULE = '[caprieval]'
+
+NANOBODY_URL = 'https://www.bonvinlab.org/education/HADDOCK3/HADDOCK3-nanobody-antigen/'
+
+NANOBODY_PROTOCOL = '''
+[topoaa]
+
+[rigidbody]
+{restraints}sampling = {sampling}
+
+[caprieval]
+
+[seletop]
+select = {select}
+
+[flexref]
+tolerance = {tolerance}
+{restraints}
+[caprieval]
+
+[emref]
+{restraints}
+[caprieval]
+
+[clustfcc]
+
+[seletopclusts]
+top_models = {topModels}
+
+[caprieval]
+
+[contactmap]
+
+# ===================================================================='''

@@ -4,3 +4,5 @@
 # Find documentation here: https://scipion-em.github.io/docs/docs/developer/creating-a-viewer
 # **************************************************************************
 from .viewer_prodigy import *
+from .viewer_mkensemble import *
+from .viewer_haddock import *

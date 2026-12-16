@@ -132,4 +132,12 @@ AddNumberedElementWizard().addTarget(protocol=ProtHaddockPrediction,
                                       inputs=['createStepLine'],
                                       outputs=['workflowSum'])
 
-
+# CAPRI reference
+SelectChainWizardQT().addTarget(protocol=ProtHaddockPrediction,
+                                targets=['refChain_1'],
+                                inputs=['refStruct'],
+                                outputs=['refChain_1'])
+SelectChainWizardQT().addTarget(protocol=ProtHaddockPrediction,
+                                targets=['refChain_2'],
+                                inputs=['refStruct'],
+                                outputs=['refChain_2'])
